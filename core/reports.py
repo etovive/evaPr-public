@@ -1417,54 +1417,107 @@ class BornerPlanGenerator:
 
         return str(point_idx)
 
+    BORNER_SHEET_NAME = "Plano de Borner"
+    BORNER_MOTOR_SHEET_NAME = "Plano de Borner Motores"
+
     def generate_borner_plan_sheet(self, app):
+        """Genera/actualiza las dos hojas del Plano de Borner.
+
+        Los bloques de motores van a una hoja propia ("Plano de Borner Motores")
+        situada antes de "Plano de Borner", que conserva el resto de bloques.
         """
-        Genera o actualiza la hoja de Plano de Borner usando SVG borner-pdf.svg.
-        Agrupa las bornas por componente conectado y muestra sus conexiones de entrada/salida.
+        motor_sheet, others_sheet = self._ensure_split_sheets(app)
+
+        active = app.project.get_active_sheet()
+        if active is not motor_sheet and active is not others_sheet:
+            target_index = app.project.sheets.index(motor_sheet)
+            app.switch_to_sheet(target_index)
+            # El cambio de hoja dispara refresh_current_sheet (ver evaPr.py).
+        else:
+            self.refresh_current_sheet(app)
+
+        try:
+            app.save_undo_checkpoint()
+        except Exception:
+            pass
+
+    def _ensure_split_sheets(self, app):
+        """Garantiza las dos hojas del Plano de Borner y su orden.
+
+        Devuelve (hoja_motores, hoja_resto). La hoja de motores queda
+        inmediatamente antes de la hoja del resto.
         """
-        # 1. Buscar si ya existe una hoja "Plano de Borner"
-        borner_sheet = None
-        borner_index = -1
+        sheets = app.project.sheets
+        active_obj = app.project.get_active_sheet()
 
-        for i, sheet in enumerate(app.project.sheets):
-            if sheet.name == "Plano de Borner":
-                borner_sheet = sheet
-                borner_index = i
-                break
+        def find(name):
+            for i, sheet in enumerate(sheets):
+                if sheet.name == name:
+                    return i
+            return -1
 
-        # 2. Si no existe, crearla al final
-        if not borner_sheet:
-            borner_sheet = app.project.add_sheet("Plano de Borner")
-            borner_index = len(app.project.sheets) - 1
+        if find(self.BORNER_SHEET_NAME) == -1:
+            app.project.add_sheet(self.BORNER_SHEET_NAME)
+        if find(self.BORNER_MOTOR_SHEET_NAME) == -1:
+            app.project.add_sheet(self.BORNER_MOTOR_SHEET_NAME)
 
-        # 3. Cambiar a esa hoja para manipularla
-        app.switch_to_sheet(borner_index)
+        motor_idx = find(self.BORNER_MOTOR_SHEET_NAME)
+        others_idx = find(self.BORNER_SHEET_NAME)
 
-        # 4. Marcar hoja como no editable (propiedad especial)
-        borner_sheet.editable = False
+        # Colocar motores justo antes del resto (motores = primera hoja).
+        if motor_idx != others_idx - 1:
+            motor_sheet = sheets.pop(motor_idx)
+            others_idx = find(self.BORNER_SHEET_NAME)
+            sheets.insert(others_idx, motor_sheet)
 
-        # 5. Limpiar contenido existente en la hoja
+        # La inserción pudo desplazar la hoja activa: restaurarla por identidad.
+        if active_obj is not None and any(s is active_obj for s in sheets):
+            app.project.active_sheet_index = next(
+                i for i, s in enumerate(sheets) if s is active_obj)
+        else:
+            app.project.active_sheet_index = min(
+                app.project.active_sheet_index, len(sheets) - 1)
+
+        motor_sheet = sheets[find(self.BORNER_MOTOR_SHEET_NAME)]
+        others_sheet = sheets[find(self.BORNER_SHEET_NAME)]
+        motor_sheet.editable = False
+        others_sheet.editable = False
+        return motor_sheet, others_sheet
+
+    def _clear_canvas_state(self, app):
+        """Vacía el lienzo y las listas en memoria antes de redibujar."""
         app.canvas.delete("all")
-        app.components.clear()
-        app.connections.clear()
-        app.text_components.clear()
+        for attr in ('components', 'connections', 'text_components',
+                     'image_components', 'lines', 'shapes', 'block_terminals'):
+            lst = getattr(app, attr, None)
+            if isinstance(lst, list):
+                lst.clear()
         if hasattr(app, 'shape_manager'):
             app.shape_manager.shapes.clear()
-
-        # Re-dibujar grid y configuraciones básicas
+        if hasattr(app, 'shielding_manager'):
+            shieldings = getattr(app.shielding_manager, 'shieldings', None)
+            if isinstance(shieldings, list):
+                for sh in shieldings:
+                    try:
+                        sh.clear(app.canvas)
+                    except Exception:
+                        pass
+                shieldings.clear()
         app.draw_grid(force=True)
 
-        # 6. Recolectar datos de TODAS las bornas del proyecto
-        all_borners = self._collect_all_borners_with_connections(app.project, app)
-
-        # 7. Agrupar bornas por componente conectado
-        grouped_borners = self._group_borners_by_component(all_borners)
-
-        # 8. Dibujar Plano de Borner con SVG
-        self._draw_borner_plan(app, grouped_borners)
-
-        # 9. Marcar como modificado
-        app.save_undo_checkpoint()
+    def _render_subset_into_sheet(self, app, grouped_borners, sheet, kind_filter):
+        """Dibuja un subconjunto (Motor/Otro) y lo guarda en la hoja indicada."""
+        self._clear_canvas_state(app)
+        self._draw_borner_plan(app, grouped_borners, kind_filter=kind_filter)
+        if hasattr(app, '_save_current_sheet_state'):
+            # Guardar con el índice de esta hoja como activo (la simulación
+            # cross-page usa active_sheet_index) y restaurarlo después.
+            prev_active = app.project.active_sheet_index
+            try:
+                app.project.active_sheet_index = app.project.sheets.index(sheet)
+                app._save_current_sheet_state(sheet)
+            finally:
+                app.project.active_sheet_index = prev_active
 
     def _collect_all_borners_with_connections(self, project, app):
         """
@@ -1927,7 +1980,7 @@ class BornerPlanGenerator:
 
         return grouped
 
-    def _draw_borner_plan(self, app, grouped_borners):
+    def _draw_borner_plan(self, app, grouped_borners, kind_filter=None):
         """
         Dibuja el plano de bornes completo según el layout profesional:
         - Etiquetas de ENTRADA arriba (componentes que llegan al borne)
@@ -2013,6 +2066,14 @@ class BornerPlanGenerator:
             else:
                 component_type = group_key  # Tipo como Roller-Switch
                 component_label = group_key  # Label como Roller-Switch
+
+            # Filtro opcional para la exportación PDF: permite dibujar sólo los
+            # grupos de motores en una página y el resto en otra, sin cambiar
+            # el dibujo de cada grupo.
+            if kind_filter == 'Motor' and component_type != 'Motor':
+                continue
+            if kind_filter == 'Otro' and component_type == 'Motor':
+                continue
 
             group_start_x = current_x
             terminal_centers = []
@@ -2397,28 +2458,47 @@ class BornerPlanGenerator:
             )
             app.text_components.append(comp_name)
 
-    def refresh_current_sheet(self, app):
-        """Regenera el contenido de la hoja actual (útil para redibujado)."""
-        # 5. Limpiar contenido existente en la hoja
-        app.canvas.delete("all")
-        app.components.clear()
-        app.connections.clear()
-        app.text_components.clear()
-        if hasattr(app, 'shape_manager'):
-            app.shape_manager.shapes.clear()
-        if hasattr(app, 'image_components'):
-            app.image_components.clear()
+    def refresh_current_sheet(self, app, kind_filter=None):
+        """Regenera el Plano de Borner en sus dos hojas (motores y resto).
 
-        app.draw_grid(force=True)
-
-        # 6. Recolectar datos
+        ``kind_filter`` conserva el modo antiguo de redibujar sólo un
+        subconjunto ('Motor' u 'Otro') sobre el lienzo, sin tocar las hojas.
+        """
         all_borners = self._collect_all_borners_with_connections(app.project, app)
-
-        # 7. Agrupar bornas
         grouped_borners = self._group_borners_by_component(all_borners)
 
-        # 8. Dibujar Plano
-        self._draw_borner_plan(app, grouped_borners)
+        if kind_filter is not None:
+            self._clear_canvas_state(app)
+            self._draw_borner_plan(app, grouped_borners, kind_filter=kind_filter)
+            return
+
+        motor_sheet, others_sheet = self._ensure_split_sheets(app)
+
+        active = app.project.get_active_sheet()
+        if active is not motor_sheet and active is not others_sheet:
+            app.project.active_sheet_index = app.project.sheets.index(motor_sheet)
+            active = motor_sheet
+
+        # Dibujar primero la hoja inactiva y por último la activa, de forma que
+        # el lienzo quede mostrando la hoja activa sin recargarla después.
+        if active is motor_sheet:
+            order = [(others_sheet, 'Otro'), (motor_sheet, 'Motor')]
+        else:
+            order = [(motor_sheet, 'Motor'), (others_sheet, 'Otro')]
+
+        for sheet, kind in order:
+            self._render_subset_into_sheet(app, grouped_borners, sheet, kind)
+
+        if hasattr(app, 'update_sheet_list_ui'):
+            try:
+                app.update_sheet_list_ui()
+            except Exception:
+                pass
+        if hasattr(app, 'draw_sheet_frame'):
+            try:
+                app.draw_sheet_frame()
+            except Exception:
+                pass
 
     def _render_borner_svg(self, app, x, y, width, height, borner=None):
         """
@@ -4411,7 +4491,7 @@ class Cabinet2DGenerator:
                         'motor', 'boya', 'solenoide', 'selenoid', 'sensor', 'presostato',
                         'pressostato', 'presion', 'pressure', 'flow-switch', 'caudal',
                         'nivel', 'level', 'flotador', 'roller', 'external', 'externo',
-                        'conxn', 'dot', 'nodo', 'empalme'
+                        'conxn', 'dot', 'nodo', 'empalme', 'runxin', 'head-runxin'
                     ]
                 ) or svg.endswith('selenoid-coil.svg')
             )

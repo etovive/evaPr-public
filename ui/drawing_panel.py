@@ -454,7 +454,17 @@ class DrawingPanel:
             # Renombrar hoja
             if hasattr(self, 'app'):
                 import tkinter.simpledialog as simpledialog
-                current_name = self.worksheets_listbox.get(index).replace("📄 ", "").replace("👉 ", "")
+                current_display = self.worksheets_listbox.get(index)
+                current_name = current_display
+                for prefix in ("👉 ", "📄 ", "📋 ", "📏 "):
+                    if current_name.startswith(prefix):
+                        current_name = current_name[len(prefix):]
+                        break
+                # Quitar numeración visual "N-"
+                if "-" in current_name:
+                    num, rest = current_name.split("-", 1)
+                    if num.strip().isdigit():
+                        current_name = rest
                 new_name = simpledialog.askstring("Renombrar", "Nuevo nombre:", initialvalue=current_name)
                 if new_name:
                     self.app.rename_current_sheet(new_name)

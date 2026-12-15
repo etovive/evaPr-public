@@ -1,0 +1,34 @@
+Estos son los nombres de campos que el exportador reconoce en una plantilla PDF:
+- PROYECTO o NOMBRE DEL PROYECTO
+- DIBUJADO o DIBUJADO POR
+- REVISADO o REVISADO POR
+- APROBADO o APROBADO POR
+- EMPRESA
+- DIRECCION
+- ESCALA
+- VERSION
+- HOJA
+- HOJAS
+- HOJA # DE #
+- NHOJA o NOMBRE HOJA
+- FORMATO
+- FECHA
+Los nombres no distinguen mayúsculas, tildes, espacios, guiones ni símbolos. Por ejemplo, DIBUJADO_POR, Dibujado por y DIBUJADOPOR se interpretan igual.
+
+Para cajetines definidos como plantilla JSON también se admiten:
+- codigo
+- nombre_documento
+- cliente
+- direccion
+- fecha / date
+- proyecto / project
+- empresa / company
+- escala / scale
+- dibujado_por / drawn_by
+- revisado_por / reviewed_by
+- aprobado_por / approved_by
+- hoja / sheet_number
+- hojas / total_sheets
+- nhoja, nombre_hoja o sheet_name
+- formato / page_format
+La plantilla clienteUA3.pte actual tiene muchos campos genéricos tipo Text Field; esos no se rellenan automáticamente. Conviene renombrarlos usando uno de los nombres anteriores.

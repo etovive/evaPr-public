@@ -4425,7 +4425,7 @@ class PlanoElectrico:
 
             # REGENERAR REPORTES SI ES NECESARIO (Redibujar al cambiar de pestaña)
             # Esto soluciona problemas visuales y asegura datos actualizados
-            if new_sheet.name == "Plano de Borner":
+            if new_sheet.name in ("Plano de Borner", "Plano de Borner Motores"):
                 try:
                     # BornerPlanGenerator ya está importado de core.reports
                     generator = BornerPlanGenerator(self.project)
@@ -4898,7 +4898,7 @@ class PlanoElectrico:
                 if i == self.project.active_sheet_index:
                     prefix = "👉 " # Indicador de activa
 
-                self.drawing_panel.worksheets_listbox.insert(tk.END, f"{prefix}{sheet.name}")
+                self.drawing_panel.worksheets_listbox.insert(tk.END, f"{prefix}{i + 1}-{sheet.name}")
 
             # SELECCIONAR HOJA ACTIVA (Después de insertar todas)
             active_idx = self.project.active_sheet_index + 1
@@ -4949,7 +4949,7 @@ class PlanoElectrico:
             menu.add_separator()
 
             # Solo mostrar "Generar" si no es ya un plano unifilar y no es una hoja de reporte
-            report_names = ["Prescripciones de Seguridad", "Lista de Materiales", "Resumen de Gabinete", "Plano de Borner", "Hoja de Gabinete 2D", "Tabla de Cableado"]
+            report_names = ["Prescripciones de Seguridad", "Lista de Materiales", "Resumen de Gabinete", "Plano de Borner", "Plano de Borner Motores", "Hoja de Gabinete 2D", "Tabla de Cableado"]
             if not selected_sheet.name.startswith("Plano Unifilar") and selected_sheet.name not in report_names:
                 menu.add_command(label="Generar Plano Unifilar", command=lambda: self.insert_unifilar_sheet_from_idx(sheet_index))
                 menu.add_separator()
@@ -5138,7 +5138,7 @@ class PlanoElectrico:
         menu = tk.Menu(self.root, tearoff=0)
 
         is_unifilar = current_sheet and current_sheet.name.startswith("Plano Unifilar")
-        report_names = ["Prescripciones de Seguridad", "Lista de Materiales", "Resumen de Gabinete", "Plano de Borner", "Hoja de Gabinete 2D", "Tabla de Cableado"]
+        report_names = ["Prescripciones de Seguridad", "Lista de Materiales", "Resumen de Gabinete", "Plano de Borner", "Plano de Borner Motores", "Hoja de Gabinete 2D", "Tabla de Cableado"]
         is_report = current_sheet and current_sheet.name in report_names
 
         # Opciones generales de la hoja
@@ -6385,6 +6385,7 @@ class PlanoElectrico:
             "Numeración por Código de Motor (Estructura de Bloque de Campo)",
             "Numeración Secuencial por Regleta de Bornes",
             "Numeración por Potencial",
+            "Numeración por Destino",
         ]
         wire_numbering_enabled = tk.BooleanVar(value=temp_config.get("wire_numbering_enabled", False))
         wire_numbering_type_var = tk.StringVar(

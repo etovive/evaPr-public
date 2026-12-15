@@ -1100,7 +1100,7 @@ class Component:
         # Aplicar snap solo si el snap está habilitado y el componente está cerca del grid
         if hasattr(self.canvas, 'master') and hasattr(self.canvas.master, 'snap_to_grid'):
             snap_enabled = self.canvas.master.snap_to_grid_enabled.get() if hasattr(self.canvas.master, 'snap_to_grid_enabled') else False
-            if snap_enabled:
+            if snap_enabled and not getattr(self.canvas.master, '_drag_in_progress', False):
                 snapped_x, snapped_y = self.canvas.master.snap_to_grid(self.x, self.y, tolerance=25)
                 # Solo aplicar snap si está razonablemente cerca del grid
                 distance = ((self.x - snapped_x) ** 2 + (self.y - snapped_y) ** 2) ** 0.5

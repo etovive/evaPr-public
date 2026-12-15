@@ -195,6 +195,7 @@ class AppConstants:
         "Lista de Materiales",
         "Resumen de Gabinete",
         "Plano de Borner",
+        "Plano de Borner Motores",
         "Prescripciones de Seguridad",
         "Tabla de Cableado"
     ]

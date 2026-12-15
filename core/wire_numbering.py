@@ -1,10 +1,30 @@
+import math
+import re
+from pathlib import Path
+
+
 class WireNumberingManager:
     """
     Gestor de Numeración por Bloques de Motor.
     Asigna rangos (100, 200, 300...) rastreando las ramas desde la carga hacia arriba,
     manteniendo las barras de alimentación (L1, N, PE) sin numeración secuencial.
     """
+    RESERVED_DESTINATION_KEYWORDS = {
+        'source', 'power', 'supply', 'bus', 'phases', 'phase', 'l1', 'l2', 'l3',
+        'neutral', 'ground', 'pe', 'earth', 'fase', 'barra', 'distribucion',
+        'breaker', 'disyuntor', 'fuente', 'conector', 'terminal', 'borner'
+    }
+
+    # Palabras clave que indican componentes de destino numerables
+    _DESTINATION_PRIORITY_KEYWORDS = (
+        'motor', 'contactor', 'rele', 'lamp', 'lampara', 'piloto', 'buzzer',
+        'coil', 'resistor', 'sensor', 'actuator', 'dosificadora', 'boya',
+        'presostato', 'interruptor', 'selector', 'button', 'mushroom',
+    )
     RESERVED_NAMES = {'L1', 'L2', 'L3', 'L4', 'N', 'PE', 'GND', '+24V', '-24V', '24V+', '0V'}
+
+    # Modo de numeración por destino: numeración basada en el componente destino
+    NUMERACION_DESTINO = "Numeración por Destino"
 
     # Orden canonico de las fases para la Numeracion por Potencial:
     # L1 -> 1, L2 -> 2, L3 -> 3, L4 -> 4, N -> 5, GND -> 6
@@ -20,8 +40,8 @@ class WireNumberingManager:
     # Componentes que AISLAN el potencial: el cable del otro lado no es del
     # mismo potencial. Mismo criterio que simulation/energy_propagation.py.
     _PHASE_ISOLATING_KEYWORDS = (
-        'resistor', 'coil', 'buzzer', 'lamp', 'lampara',
-        'sst-c', 'vdf-c', 'power_supply_dc', 'power_supply_ac',
+        'resistor', 'coil', 'buzzer', 'lamp', 'lampara', 'piloto',
+        'motor', 'sst-c', 'vdf-c', 'power_supply_dc', 'power_supply_ac',
     )
 
     # Hojas secundarias de maniobra/control: en ellas la Numeracion por Potencial
@@ -34,28 +54,88 @@ class WireNumberingManager:
     _CONTACT_KEYWORDS = ('switch', 'contact', 'selector', 'boton', 'mushroom',
                          'pulsador', 'button')
 
+    _EXCLUDED_SHEET_PREFIXES = ('PLANO UNIFILAR',)
+
+    _terminal_role_cache = {}
+
     def __init__(self, app):
         self.app = app
         self.net_map = {}
         self.net_labels = {}
         self.comp_map = {}
+        self._comp_sheet_key = {}
 
     def update_numbering(self, sheet_idx=0):
         if not hasattr(self.app, 'components') or not self.app.components:
             return
 
-        self.comp_map = {id(c): c for c in self.app.components if c is not None}
         self.net_map = {}
         self.net_labels = {}
-
-        self._group_equipotentials()
+        self._comp_sheet_key = {}
 
         numbering_type = "Numeración por Bloques de Motor"
         try:
             numbering_type = getattr(self.app, 'config', {}).get("wire_numbering_type", numbering_type)
         except Exception:
             pass
+
+        if numbering_type == "Numeración por Potencial":
+            components, connections = self._collect_numbering_graph()
+            if not components:
+                components = list(getattr(self.app, 'components', []) or [])
+                connections = list(getattr(self.app, 'connections', []) or [])
+            self.comp_map = {id(c): c for c in components if c is not None}
+            self._group_equipotentials(
+                node_mode=True,
+                split_protections=True,
+                components=components,
+                connections=connections,
+                project_components=components,
+            )
+            self._assign_labels_global_nodes(sheet_idx)
+            return
+
+        self.comp_map = {id(c): c for c in self.app.components if c is not None}
+        self._group_equipotentials()
         self._dispatch_numbering(numbering_type, sheet_idx)
+
+    def _collect_numbering_graph(self):
+        components = []
+        connections = []
+        try:
+            project = self.app.project
+            sheets = project.sheets
+            active_idx = project.active_sheet_index
+        except Exception:
+            return (list(getattr(self.app, 'components', []) or []),
+                    list(getattr(self.app, 'connections', []) or []))
+
+        seen_components = set()
+        seen_connections = set()
+        for i, sheet in enumerate(sheets):
+            name = str(getattr(sheet, 'name', '') or '')
+            if any(name.upper().startswith(prefix) for prefix in self._EXCLUDED_SHEET_PREFIXES):
+                continue
+            if i == active_idx:
+                sheet_components = list(getattr(self.app, 'components', []) or [])
+                sheet_connections = list(getattr(self.app, 'connections', []) or [])
+            else:
+                sheet_components = list(getattr(sheet, 'live_components', []) or [])
+                sheet_connections = list(getattr(sheet, 'live_connections', []) or [])
+
+            priority = 0 if self._is_secondary_sheet_name(name) else 1
+            for comp in sheet_components:
+                if comp is None or id(comp) in seen_components:
+                    continue
+                seen_components.add(id(comp))
+                components.append(comp)
+                self._comp_sheet_key[id(comp)] = (priority, i)
+            for conn in sheet_connections:
+                if conn is None or id(conn) in seen_connections:
+                    continue
+                seen_connections.add(id(conn))
+                connections.append(conn)
+        return components, connections
 
     def _dispatch_numbering(self, numbering_type, sheet_idx):
         """Despacha a la lógica de asignación según el tipo de numeración configurado."""
@@ -78,28 +158,165 @@ class WireNumberingManager:
                 # circuito nuevo (L1 = 1, salida del breaker = 11).
                 self._group_equipotentials(split_breakers=True)
                 self._assign_labels_by_potential(sheet_idx)
+        elif numbering_type == self.NUMERACION_DESTINO:
+            self._assign_labels_by_destination(sheet_idx)
         else:
             # Estilo por defecto: Numeración por Bloques de Motor (sin cambios)
             self._assign_labels(sheet_idx)
+
+    def _is_secondary_sheet_name(self, name):
+        upper = str(name or '').upper()
+        return any(k in upper for k in self._SECONDARY_SHEET_KEYWORDS)
 
     def _is_secondary_sheet(self):
         """True si la hoja activa es de control/maniobra (numeracion por nodos)."""
         try:
             sheet = self.app.project.get_active_sheet()
-            name = str(getattr(sheet, 'name', '') or '').upper()
+            name = str(getattr(sheet, 'name', '') or '')
         except Exception:
             return False
-        return any(k in name for k in self._SECONDARY_SHEET_KEYWORDS)
+        return self._is_secondary_sheet_name(name)
+
+    def _comp_is_secondary(self, c_id):
+        key = getattr(self, '_comp_sheet_key', {}).get(c_id)
+        if key is not None:
+            return key[0] == 0
+        return self._is_secondary_sheet()
+
+    _GROUND_TAGS = {'PE', 'GND', 'TIERRA'}
+
+    def _is_ground_component(self, comp):
+        """True si el componente representa tierra/proteccion (PE).
+
+        Se reconoce por nombre (PE/GND/Tierra), por el simbolo (T.svg y
+        variantes) y por el tipo detectado por Component ('tierra').
+        """
+        if not comp:
+            return False
+        label_data = getattr(comp, 'label_data', {})
+        if isinstance(label_data, dict):
+            raw = str(label_data.get('name', '') or '').upper()
+        else:
+            raw = str(getattr(label_data, 'name', '') or '').upper()
+        if raw in self._GROUND_TAGS:
+            return True
+        svg = str(getattr(comp, 'svg_file', '') or '').lower()
+        if svg in ('t.svg', 'tierra.svg', 'ground.svg'):
+            return True
+        if 'tierra' in svg or 'ground' in svg:
+            return True
+        return str(getattr(comp, 'component_type', '') or '').lower() == 'tierra'
 
     def _get_comp_tag(self, comp):
-        """Extrae el nombre/tag del componente de forma segura."""
+        """Extrae el nombre/tag del componente de forma segura.
+
+        Los simbolos de tierra/proteccion se normalizan a 'PE' para que la
+        numeracion los trate como conductor de proteccion (IEC 60445) y no
+        como una fase.
+        """
         if not comp: return ""
+        if self._is_ground_component(comp):
+            return 'PE'
         label_data = getattr(comp, 'label_data', {})
         if isinstance(label_data, dict):
             return str(label_data.get('name', '') or '').upper()
         return str(getattr(label_data, 'name', '') or '').upper()
 
-    def _group_equipotentials(self, split_breakers=False, node_mode=False):
+    def _svg_path_for(self, comp):
+        svg_file = str(getattr(comp, 'svg_file', '') or '')
+        if not svg_file:
+            return None
+        category = str(getattr(comp, 'category', '') or '').lower()
+        base = str(getattr(comp, 'svg_path', '') or '')
+        candidates = []
+        if base:
+            candidates.append(Path(base) / category / svg_file)
+            candidates.append(Path(base) / svg_file)
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates.append(repo_root / 'svgs' / category / svg_file)
+        candidates.append(repo_root / 'svgs' / svg_file)
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return None
+
+    def _parse_svg_terminal_roles(self, path):
+        try:
+            stat = path.stat()
+            cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+        except Exception:
+            cache_key = (str(path), 0, 0)
+        if cache_key in self._terminal_role_cache:
+            return self._terminal_role_cache[cache_key]
+        try:
+            content = path.read_text(encoding='utf-8', errors='ignore')
+        except Exception:
+            return []
+        items = []
+        for match in re.finditer(r'<(path|text|rect|ellipse)\b([^>]*)>', content):
+            attrs = match.group(2)
+            label_match = re.search(r'aria-label="([^"]*)"', attrs)
+            if not label_match:
+                continue
+            label = label_match.group(1).strip().upper()
+            if not label:
+                continue
+            x = y = None
+            path_match = re.search(r'\bd="([^"]*)"', attrs)
+            if path_match:
+                coord_match = re.search(r'[Mm]\s*([-\d.]+)[,\s]+([-\d.]+)', path_match.group(1))
+                if coord_match:
+                    x = float(coord_match.group(1))
+                    y = float(coord_match.group(2))
+            if x is None:
+                x_match = re.search(r'\bx="([-\d.]+)"', attrs)
+                y_match = re.search(r'\by="([-\d.]+)"', attrs)
+                if x_match:
+                    x = float(x_match.group(1))
+                if y_match:
+                    y = float(y_match.group(1))
+            if x is None or y is None:
+                continue
+            items.append((label, x, y))
+        self._terminal_role_cache[cache_key] = items
+        return items
+
+    def _get_terminal_roles(self, comp):
+        points = list(getattr(comp, 'conn_points', []) or [])
+        roles = [''] * len(points)
+        if not points:
+            return roles
+        path = self._svg_path_for(comp)
+        if path is None:
+            return roles
+        items = self._parse_svg_terminal_roles(path)
+        if not items:
+            return roles
+
+        size = getattr(comp, 'size', [0, 0]) or [0, 0]
+        width = max([getattr(p, 'x', 0) for p in points] + [size[0] if len(size) > 0 else 0, 1])
+        height = max([getattr(p, 'y', 0) for p in points] + [size[1] if len(size) > 1 else 0, 1])
+        edge = height * 0.25
+        tolerance = max(8.0, width * 0.25)
+
+        for i, point in enumerate(points):
+            py = getattr(point, 'y', 0)
+            side = 'top' if py < height / 2 else 'bottom'
+            candidates = []
+            for label, lx, ly in items:
+                label_side = 'top' if ly < edge else ('bottom' if ly > height - edge else None)
+                if label_side == side:
+                    candidates.append((label, lx))
+            if not candidates:
+                continue
+            label, lx = min(candidates, key=lambda item: abs(item[1] - getattr(point, 'x', 0)))
+            if abs(lx - getattr(point, 'x', 0)) <= tolerance:
+                roles[i] = label
+        return roles
+
+    def _group_equipotentials(self, split_breakers=False, node_mode=False,
+                              split_protections=False, components=None,
+                              connections=None, project_components=None):
         """Agrupa los puntos de conexion en redes electricas (union-find).
 
         Cuando split_breakers=True (Numeración por Potencial en hojas de
@@ -113,6 +330,9 @@ class WireNumberingManager:
         comparten nodo; los contactos abiertos (NO/NCNO) y las cargas
         separan nodos y cada lado conserva SU numero.
         """
+        components = list(self.app.components if components is None else components)
+        connections = list(self.app.connections if connections is None else connections)
+
         parent = {}
         point_phase = {}
 
@@ -127,7 +347,7 @@ class WireNumberingManager:
             if root_i != root_j:
                 parent[root_i] = root_j
 
-        for conn in self.app.connections:
+        for conn in connections:
             p1 = (id(conn.start_component), conn.start_point_idx)
             p2 = (id(conn.end_component), conn.end_point_idx)
             union(p1, p2)
@@ -138,7 +358,7 @@ class WireNumberingManager:
             if t2 in self.RESERVED_NAMES:
                 point_phase[p2] = t2
 
-        for comp in self.app.components:
+        for comp in components:
             if comp is None: continue
             svg = str(getattr(comp, 'svg_file', '') or '').lower()
             tag = self._get_comp_tag(comp)
@@ -147,6 +367,7 @@ class WireNumberingManager:
             is_junction = is_bus_connector or any(x in svg for x in ['punto', 'empalme', 'junction', 'conxn', 'distribuidor'])
             is_bridge = any(x in svg for x in ['puente', 'bridge', 'jumper'])
             is_breaker = ('breaker' in svg) or (tag == 'Q1')
+            is_protection = self._starts_circuit(comp) if split_protections else is_breaker
             pts = getattr(comp, 'conn_points', [])
             if not pts: continue
 
@@ -155,11 +376,13 @@ class WireNumberingManager:
                 # viene vacio, se detectan por el tipo. Unen sus puntos.
                 is_junction = True
 
-            if is_breaker:
-                # Cada polo de breaker es columna vertical; polos aislados.
-                # En node_mode la proteccion esta cerrada por esquema: su
-                # entrada y su salida son el MISMO nodo.
-                if node_mode or not split_breakers:
+            if is_protection:
+                closed_in_control = (
+                    not split_breakers
+                    and (not split_protections or self._comp_is_secondary(id(comp)))
+                    and is_breaker
+                )
+                if closed_in_control:
                     half = len(pts) // 2
                     for i in range(half):
                         union((id(comp), i), (id(comp), i + half))
@@ -194,23 +417,36 @@ class WireNumberingManager:
                 for i in range(half):
                     union((id(comp), i), (id(comp), i + half))
 
-        # conxn.svg y conxn2.svg son los dos extremos del MISMO cable.
-        # Se unen en Numeración por Potencial (split_breakers o node_mode)
-        # para que el cable sea reconocido como una sola red.
-        if split_breakers or node_mode:
-            name_comps = {}
-            for comp in self.app.components:
-                if comp is None: continue
-                svg = str(getattr(comp, 'svg_file', '') or '').lower()
-                if svg in ('conxn.svg', 'conxn2.svg'):
-                    tag = self._get_comp_tag(comp)
-                    name_comps.setdefault(tag, []).append(comp)
-            for tag, comps_list in name_comps.items():
-                if len(comps_list) < 2: continue
-                for i in range(len(comps_list) - 1):
-                    for p1 in range(len(getattr(comps_list[i], 'conn_points', []) or [])):
-                        for p2 in range(len(getattr(comps_list[i+1], 'conn_points', []) or [])):
-                            union((id(comps_list[i]), p1), (id(comps_list[i+1]), p2))
+        # conxn.svg y conxn2.svg representan los extremos de un MISMO enlace.
+        # El nombre del enlace (A, B, 1, 2...) identifica el conductor en TODO
+        # el proyecto: dos conxn/conxn2 con el mismo nombre son el mismo nodo
+        # aunque esten en hojas distintas, como si el cable nunca se cortara.
+        # Se aplica en TODOS los estilos de numeracion.
+        local_ids = set(self.comp_map)
+        if project_components is None:
+            try:
+                project_comps = self.app.get_all_project_components()
+            except Exception:
+                project_comps = getattr(self.app, 'components', [])
+        else:
+            project_comps = project_components
+        name_comps = {}
+        for comp in project_comps:
+            if comp is None: continue
+            svg = str(getattr(comp, 'svg_file', '') or '').lower()
+            if svg in ('conxn.svg', 'conxn2.svg'):
+                tag = self._get_comp_tag(comp)
+                name_comps.setdefault(tag, []).append(comp)
+        for tag, comps_list in name_comps.items():
+            # Solo enlaces presentes en la hoja activa: asi no se introducen
+            # redes remotas que puedan desplazar la numeracion local.
+            if not any(id(comp) in local_ids for comp in comps_list):
+                continue
+            if len(comps_list) < 2: continue
+            for i in range(len(comps_list) - 1):
+                for p1 in range(len(getattr(comps_list[i], 'conn_points', []) or [])):
+                    for p2 in range(len(getattr(comps_list[i+1], 'conn_points', []) or [])):
+                        union((id(comps_list[i]), p1), (id(comps_list[i+1]), p2))
 
         self.net_map = {p: find(p) for p in parent}
 
@@ -408,6 +644,22 @@ class WireNumberingManager:
             raw = getattr(label_data, 'voltaje', '') or ''
         return str(raw).strip().upper().replace(' ', '')
 
+    def _get_source_potentials(self, comp):
+        declared = self._get_potential(comp)
+        if not declared:
+            return {}
+        points = list(getattr(comp, 'conn_points', []) or [])
+        roles = self._get_terminal_roles(comp)
+        outputs = {}
+        for index, role in enumerate(roles):
+            if role == '+':
+                outputs[index] = f'+{declared}'
+            elif role == '-':
+                outputs[index] = '0'
+        if outputs:
+            return outputs
+        return {index: declared for index in range(len(points))}
+
     # Protecciones: al atravesarlas arranca un circuito nuevo y por ahi cambia la
     # numeracion (L1 = 1, y la salida del breaker de control = 11).
     _PROTECTION_KEYWORDS = (
@@ -488,14 +740,22 @@ class WireNumberingManager:
         for c_id in sorted(self.comp_map, key=self._comp_order_key):
             comp = self.comp_map[c_id]
             tag = self._get_comp_tag(comp)
-            declared = self._get_potential(comp)
+            is_supply = self._is_supply(comp)
+            source_potentials = self._get_source_potentials(comp)
+            if source_potentials:
+                for p_idx, pot in source_potentials.items():
+                    root = self.net_map.get((c_id, p_idx))
+                    if root is None:
+                        continue
+                    prev = seeds.get(root)
+                    if prev is None or rank(pot) < rank(prev):
+                        seeds[root] = pot
+                    (supply_roots if is_supply else feed_roots).add(root)
+                continue
             if tag in self.RESERVED_NAMES:
                 pot = tag
-            elif declared:
-                pot = declared
             else:
                 continue
-            is_supply = self._is_supply(comp)
             for p_idx in range(len(getattr(comp, 'conn_points', []) or [])):
                 root = self.net_map.get((c_id, p_idx))
                 if root is None:
@@ -865,3 +1125,231 @@ class WireNumberingManager:
             for i, root in enumerate(groups[pot], 1):
                 self.net_labels[root] = f"{family}{i:02d}"
             family += 1
+
+    def _build_global_net_order(self):
+        order = {}
+        for (c_id, p_idx), root in self.net_map.items():
+            comp = self.comp_map.get(c_id)
+            if comp is None:
+                continue
+            points = getattr(comp, 'conn_points', []) or []
+            gx = float(getattr(comp, 'x', 0) or 0)
+            gy = float(getattr(comp, 'y', 0) or 0)
+            if p_idx < len(points):
+                gx += float(getattr(points[p_idx], 'x', 0) or 0)
+                gy += float(getattr(points[p_idx], 'y', 0) or 0)
+            sheet_key = getattr(self, '_comp_sheet_key', {}).get(c_id, (1, 9999))
+            key = (sheet_key[0], sheet_key[1], gy, gx)
+            if root not in order or key < order[root]:
+                order[root] = key
+        return order
+
+    def _assign_labels_global_nodes(self, sheet_idx=0):
+        net_potential, supply_roots, feed_roots = self._resolve_net_potentials()
+        order = self._build_global_net_order()
+        fallback_key = (1, 9999, 999999.0, 999999.0)
+
+        groups = {}
+        for root in sorted(set(self.net_map.values()),
+                           key=lambda r: order.get(r, fallback_key)):
+            groups.setdefault(net_potential.get(root, ''), []).append(root)
+
+        for pot, designation in self._DESIGNATED_POTENTIALS.items():
+            for root in groups.pop(pot, ()):
+                self.net_labels[root] = designation
+
+        ordered_pots = sorted(groups, key=lambda p: (self._potential_rank(p), p))
+
+        family = 1
+        for pot in ordered_pots:
+            roots = sorted(groups[pot], key=lambda r: order.get(r, fallback_key))
+            for i, root in enumerate(roots, 1):
+                self.net_labels[root] = f"{family}{i:02d}"
+            family += 1
+
+    def _is_destination_component(self, comp):
+        """Determina si un componente es un buen candidato para ser el destino de numeración.
+
+        Prioriza motores, contactores, cargas, sensores y terminales,
+        evitando fuentes, buses y conectores de barra.
+        """
+        if not comp:
+            return False
+        svg = str(getattr(comp, 'svg_file', '') or '').lower()
+        tag = self._get_comp_tag(comp)
+
+        # Evitar fuentes y barras de alimentación
+        if any(k in svg for k in ('power_supply', 'fase', 'conxn', 'conxn2')):
+            return False
+        if tag in self.RESERVED_NAMES:
+            return False
+        if tag in self._GROUND_TAGS:
+            return False
+
+        # Priorizar componentes de destino
+        if any(k in svg for k in self._DESTINATION_PRIORITY_KEYWORDS):
+            return True
+
+        # Terminales numerables (X1, X2, TB1, etc.)
+        if re.match(r'^X\d+$', tag) or re.match(r'^TB\d+$', tag):
+            return True
+
+        # Componente de control (PLC, etc.)
+        if 'plc' in svg:
+            return True
+
+        return False
+
+    def _get_destination_tag(self, comp):
+        """Obtiene la etiqueta de destino de un componente.
+
+        Devuelve el tag del componente (ej. 'M1', 'K1', 'X1') o un identificador
+        basado en la posición si no hay tag reconocible.
+        """
+        if not comp:
+            return ""
+        tag = self._get_comp_tag(comp)
+        if tag:
+            return tag
+        # Fallback: usar nombre o tipo
+        comp_type = getattr(comp, 'component_type', '') or ''
+        if comp_type:
+            return comp_type
+        return ""
+
+    def _get_physical_terminal_label(self, comp, point_idx):
+        """Obtiene el label físico del terminal en el punto dado.
+
+        Usa la lógica existente de la tabla de cableado para traducir el índice
+        de punto al label del terminal.
+        """
+        if not comp:
+            return str(point_idx + 1) if point_idx >= 0 else ""
+
+        # Usar la misma lógica que _get_phys_term en wiring_table_generator
+        tag = self._get_comp_tag(comp)
+        if not tag:
+            return str(point_idx + 1) if point_idx >= 0 else ""
+
+        t_data = (getattr(comp, 'label_data', {}) or {}).get('terminals', '')
+        if not t_data:
+            return str(point_idx + 1) if point_idx >= 0 else ""
+
+        labels = [l.strip() for l in re.split(r'[;,\-]', t_data) if l.strip()]
+        pts = getattr(comp, 'conn_points', [])
+        if not pts or point_idx >= len(pts):
+            return str(point_idx + 1) if point_idx >= 0 else ""
+
+        # Traducir índice al label usando posición absoluta
+        rot = getattr(comp, 'rotation', 0)
+        angle = math.radians(rot)
+        cos_a = math.cos(angle)
+        sin_a = math.sin(angle)
+
+        size = getattr(comp, 'size', [0, 0]) or [0, 0]
+        abs_pts = []
+        for i, p in enumerate(pts):
+            # conn_points contiene objetos ConnectionPoint, no diccionarios.
+            # Usar atributos evita que la numeración por destino falle al
+            # intentar obtener el borne del componente de destino.
+            rx, ry = getattr(p, 'x', 0), getattr(p, 'y', 0)
+            ax = rx * cos_a - ry * sin_a
+            ay = rx * sin_a + ry * cos_a
+            abs_pts.append({'i': i, 'x': ax, 'y': ay})
+
+        indexed = sorted(
+            abs_pts,
+            key=lambda p: (round(p['x'] / 5) * 5, round(p['y'] / 5) * 5)
+        )
+
+        for order, pt in enumerate(indexed):
+            if pt['i'] == point_idx and order < len(labels):
+                return labels[order]
+        return str(point_idx + 1) if point_idx >= 0 else ""
+
+    def _assign_labels_by_destination(self, sheet_idx=0):
+        """ESTILO: Numeración por Destino.
+
+        Cada red (cable/conexión) recibe un número basado en el componente
+        destino al que conduce. El formato es <TAG_DESTINO>-<NUMERO_TERMINAL>
+        o simplemente <TAG_DESTINO> si no se identifica terminal.
+
+        Por ejemplo: M1-1, K1-5, X1-3, o solo M1, K1, X1 cuando no hay
+        información de terminal disponible.
+
+        La prioridad para elegir el destino es:
+        1. El componente de mayor prioridad al final del recorrido (motor, contactor, carga)
+        2. El terminal físico numerado (X1-3, etc.)
+        3. El tag del componente si no hay terminal
+        """
+        # 1. Identificar tags de componentes destino (usando tags, no IDs,
+        #    para evitar problemas de memoria/objeto)
+        dest_tags = set()
+        if hasattr(self.app, 'components'):
+            for c in self.app.components:
+                if c is None:
+                    continue
+                tag = self._get_comp_tag(c)
+                if tag and self._is_destination_component(c):
+                    dest_tags.add(tag.lower())  # Almacenar en minúsculas
+
+        # 2. Para cada red (usando los roots de net_map), determinar su destino
+        # net_map es un dict: { clave: net_root }.
+        # net_labels se clavea por net_root (los valores de net_map).
+        # Contador para numeración por posición cuando no hay destino
+        fallback_counter = 1
+        
+        for (c_id, p_idx), net_root in self.net_map.items():
+            # Saltar si esta red ya tiene label (por ejemplo, barras reservadas)
+            if net_root in self.net_labels and self.net_labels[net_root] in self.RESERVED_NAMES:
+                continue
+
+            dest_tag = ""
+            dest_term = ""
+
+            # Obtener el componente de esta conexión
+            comp = self.comp_map.get(c_id)
+            if comp is None:
+                continue
+
+            # Revisar el tag del componente de partida
+            tag = self._get_comp_tag(comp).lower()
+            if tag in dest_tags:
+                # Este componente es el destino
+                term_label = self._get_physical_terminal_label(comp, p_idx)
+                if term_label and term_label not in ('1', str(p_idx + 1)):
+                    dest_term = term_label
+                dest_tag = self._get_comp_tag(comp)
+            else:
+                # Revisar otros componentes conectados al mismo root
+                for other_key, other_root in self.net_map.items():
+                    if other_root != net_root:
+                        continue
+                    other_c_id = other_key[0]
+                    other_comp = self.comp_map.get(other_c_id)
+                    if other_comp is None:
+                        continue
+                    other_tag = self._get_comp_tag(other_comp).lower()
+                    if other_tag in dest_tags:
+                        other_p_idx = other_key[1]
+                        other_term_label = self._get_physical_terminal_label(other_comp, other_p_idx)
+                        if other_term_label and other_term_label not in ('1', str(other_p_idx + 1)):
+                            dest_term = other_term_label
+                        dest_tag = self._get_comp_tag(other_comp)
+                        break
+
+            # Formatear el label final
+            if dest_tag:
+                if dest_term:
+                    self.net_labels[net_root] = f"{dest_tag}-{dest_term}"
+                else:
+                    self.net_labels[net_root] = dest_tag
+            else:
+                # Sin destino identificado: numeración por posición (bloque D)
+                # Usar numeración secuencial simple: D1, D2, D3...
+                self.net_labels[net_root] = f"D{fallback_counter}"
+                fallback_counter += 1
+
+        # 4. Etiquetar redes de barras reservadas (L1, N, PE, etc.) - ya deberían
+        # estar etiquetadas por _assign_labels si corresponden, pero por seguridad
+        # las mantenemos como están (no sobrenumerar)

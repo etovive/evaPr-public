@@ -629,6 +629,37 @@ class EventHandler:
         - Selección de segmentos de línea
         - Creación de componentes de texto
         """
+        self.app.drag_data["x"] = event.x
+        self.app.drag_data["y"] = event.y
+        self.app._drag_start_screen = (event.x, event.y)
+        self.app._drag_actual_moved = False
+        self.app._drag_in_progress = False
+
+        # Descartar estados de arrastre que puedan haber quedado pendientes si un
+        # release anterior no llegó (por ejemplo al soltar fuera del canvas).
+        self.app._dragging_wire_label = False
+        self.app._dragging_wire_label_conn = None
+        if hasattr(self.app, 'selected_segment'):
+            self.app.selected_segment = None
+        if hasattr(self.app, 'selected_connection'):
+            self.app.selected_connection = None
+        self.app.locked_segment = False
+        self.app._undo_move_checkpoint_saved = False
+        if hasattr(self.app, '_group_drag_targets'):
+            try:
+                delattr(self.app, '_group_drag_targets')
+            except Exception:
+                pass
+        if getattr(self.app, 'selection_box_active', False):
+            self.app.selection_box_active = False
+            self.app.selection_box_start = None
+            try:
+                if getattr(self.app, 'selection_box_rect', None):
+                    self.app.canvas.delete(self.app.selection_box_rect)
+            except Exception:
+                pass
+            self.app.selection_box_rect = None
+
         # DETECTAR CLIC SOBRE ETIQUETA DE NUMERACIÓN DE CABLE (arrastre)
         if self._try_start_wire_label_drag(event):
             return "break"
@@ -1633,6 +1664,11 @@ class EventHandler:
 
     def on_canvas_drag(self, event):
         """Maneja el arrastre de elementos en el canvas"""
+        start = getattr(self.app, '_drag_start_screen', (event.x, event.y))
+        if abs(event.x - start[0]) > 2 or abs(event.y - start[1]) > 2:
+            self.app._drag_actual_moved = True
+            self.app._drag_in_progress = True
+
         # ARRASTRE DE ETIQUETA DE NUMERACIÓN DE CABLE (con restricción sobre la línea)
         if getattr(self.app, '_dragging_wire_label', False):
             self._drag_wire_label(event)
@@ -2052,6 +2088,8 @@ class EventHandler:
         Maneja la liberación del mouse después del arrastre
 
         """
+        self.app._drag_in_progress = False
+
         # FINALIZAR ARRASTRE DE ETIQUETA DE NUMERACIÓN DE CABLE
         if getattr(self.app, '_dragging_wire_label', False):
             self.app._dragging_wire_label = False
@@ -2211,14 +2249,41 @@ class EventHandler:
         self.app._undo_move_checkpoint_saved = False
 
         # AUTO-ALINEACIÓN: Alinear componentes movidos si el quiebre es < 10px
-        if self.app.selected_component:
-            if hasattr(self.app, 'auto_align_component_to_connections'):
-                self.app.auto_align_component_to_connections(self.app.selected_component)
-        elif hasattr(self.app, 'selected_elements') and self.app.selected_elements:
-            if hasattr(self.app, 'auto_align_component_to_connections'):
-                for element in self.app.selected_elements:
-                    if hasattr(element, 'get_connection_points_global'):
-                        self.app.auto_align_component_to_connections(element)
+        if getattr(self.app, '_drag_actual_moved', True):
+            self.app._drag_in_progress = True
+            try:
+                if self.app.selected_component:
+                    if hasattr(self.app, 'auto_align_component_to_connections'):
+                        self.app.auto_align_component_to_connections(self.app.selected_component)
+                elif hasattr(self.app, 'selected_elements') and self.app.selected_elements:
+                    if hasattr(self.app, 'auto_align_component_to_connections'):
+                        for element in self.app.selected_elements:
+                            if hasattr(element, 'get_connection_points_global'):
+                                self.app.auto_align_component_to_connections(element)
+
+                snap_enabled = (hasattr(self.app, 'snap_to_grid_enabled') and
+                                self.app.snap_to_grid_enabled.get())
+                if snap_enabled and hasattr(self.app, 'snap_to_grid'):
+                    moved = []
+                    if self.app.selected_component:
+                        moved.append(self.app.selected_component)
+                    elif hasattr(self.app, 'selected_elements'):
+                        moved.extend(self.app.selected_elements)
+
+                    for element in moved:
+                        if not hasattr(element, 'x') or not hasattr(element, 'y'):
+                            continue
+                        snapped_x, snapped_y = self.app.snap_to_grid(element.x, element.y)
+                        dx = snapped_x - element.x
+                        dy = snapped_y - element.y
+                        if dx == 0 and dy == 0:
+                            continue
+                        if hasattr(element, 'set_position') and hasattr(element, 'text'):
+                            element.set_position(snapped_x, snapped_y)
+                        elif hasattr(element, 'move'):
+                            element.move(dx, dy)
+            finally:
+                self.app._drag_in_progress = False
 
         # SNAP TO RAIL DIN AL SOLTAR — solo si el shape toca físicamente el riel
         selected_shape = self.app.get_selected_shape()

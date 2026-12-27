@@ -26,6 +26,7 @@ class LabelManager:
         'rele': 'K',
         'coil': 'K',
         'temporizador': 'KT',
+        'on-delay': 'KT',
 
         'motor': 'M',
         'light': 'H',

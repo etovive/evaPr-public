@@ -141,7 +141,11 @@ DEFAULT_CONFIG = {
             {"svg": "vdf-e.svg", "name": "Variador de Velocidad"}
         ],
         "Auxiliares": [
-            {"svg": "light.svg", "name": "Luz"}
+            {"svg": "light.svg", "name": "Luz"},
+            {"svg": "NC on-delay conect.svg", "name": "Temporizador NC on-delay conect"},
+            {"svg": "NC on-delay desconect.svg", "name": "Temporizador NC on-delay desconect"},
+            {"svg": "NO on-delay conect.svg", "name": "Temporizador NO on-delay conect"},
+            {"svg": "NO on-delay desconect.svg", "name": "Temporizador NO on-delay desconect"}
         ]
     }
 }
@@ -231,6 +235,15 @@ def load_config():
             # Asegurar que los componentes y pdf_config existan
             if "components" not in config:
                 config["components"] = copy.deepcopy(DEFAULT_CONFIG["components"])
+            else:
+                # Incorporar componentes nuevos sin borrar las personalizaciones del usuario.
+                for category, default_entries in DEFAULT_CONFIG["components"].items():
+                    entries = config["components"].setdefault(category, [])
+                    existing_svgs = {entry.get("svg") for entry in entries if isinstance(entry, dict)}
+                    for entry in default_entries:
+                        if entry["svg"] not in existing_svgs:
+                            entries.append(copy.deepcopy(entry))
+                            existing_svgs.add(entry["svg"])
 
             if "pdf_config" not in config:
                 config["pdf_config"] = copy.deepcopy(DEFAULT_CONFIG["pdf_config"])
